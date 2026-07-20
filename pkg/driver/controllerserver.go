@@ -26,6 +26,10 @@ const (
 	hyperstackCSIClusterIDKey    = "hyperstack.csi.nexgencloud.com/cluster"
 	hyperstackEnvironmentNameKey = "hyperstack.csi.nexgencloud.com/environment"
 	hyperstackClusterIdLabelKey  = "hyperstack.cloud/cluster-id"
+	// hyperstackEnvironmentParamKey lets self-managed (non-Hyperstack-provisioned)
+	// clusters set the target environment directly via a StorageClass parameter,
+	// instead of deriving it from a Hyperstack cluster object.
+	hyperstackEnvironmentParamKey = "environment"
 )
 
 func (cs *controllerServer) CreateVolume(
@@ -76,9 +80,8 @@ func (cs *controllerServer) CreateVolume(
 	}
 	clusterId, err := kubernetes.GetNodeLabel(hyperstackClusterIdLabelKey)
 	if err != nil {
-		klog.Errorf("failed to get node label: %v", err)
+		klog.Infof("CreateVolume: %s node label not set: %v", hyperstackClusterIdLabelKey, err)
 	}
-	klog.Infof("CreateVolume: Cluster label -\n%s:%s", hyperstackClusterIdLabelKey, clusterId)
 
 	properties := map[string]string{
 		hyperstackCSIClusterIDKey: clusterId,
@@ -89,17 +92,32 @@ func (cs *controllerServer) CreateVolume(
 		}
 	}
 
-	clusterIdInt, err := strconv.Atoi(clusterId)
-	if err != nil {
-		klog.Errorf("CreateVolume: Failed to convert cluster ID to int: %v", err)
-		return nil, status.Errorf(codes.Internal, "CreateVolume failed with error %v", err)
+	// Resolve the target Hyperstack environment. Precedence:
+	//   1. StorageClass parameter "environment"                (self-managed clusters)
+	//   2. node label hyperstack.csi.nexgencloud.com/environment
+	//   3. derive from a Hyperstack cluster via hyperstack.cloud/cluster-id (upstream default)
+	var volEnvironment string
+	if env := req.GetParameters()[hyperstackEnvironmentParamKey]; env != "" {
+		volEnvironment = env
+		klog.Infof("CreateVolume: using environment from StorageClass parameter %q: %s", hyperstackEnvironmentParamKey, volEnvironment)
+	} else if env, lErr := kubernetes.GetNodeLabel(hyperstackEnvironmentNameKey); lErr == nil && env != "" {
+		volEnvironment = env
+		klog.Infof("CreateVolume: using environment from node label %s: %s", hyperstackEnvironmentNameKey, volEnvironment)
+	} else {
+		klog.Infof("CreateVolume: resolving environment via cluster label %s:%q", hyperstackClusterIdLabelKey, clusterId)
+		clusterIdInt, cErr := strconv.Atoi(clusterId)
+		if cErr != nil {
+			klog.Errorf("CreateVolume: no environment override and cluster ID is not an int: %v", cErr)
+			return nil, status.Errorf(codes.Internal, "CreateVolume: set StorageClass parameter %q or node label %q, or a valid %q; error: %v",
+				hyperstackEnvironmentParamKey, hyperstackEnvironmentNameKey, hyperstackClusterIdLabelKey, cErr)
+		}
+		clusterDetail, cErr := cloud.GetClusterDetail(ctx, clusterIdInt)
+		if cErr != nil {
+			klog.Errorf("CreateVolume: Failed to GetClusterDetail: %v", cErr)
+			return nil, status.Errorf(codes.Internal, "CreateVolume failed with error %v", cErr)
+		}
+		volEnvironment = *clusterDetail.EnvironmentName
 	}
-	clusterDetail, err := cloud.GetClusterDetail(ctx, clusterIdInt)
-	if err != nil {
-		klog.Errorf("CreateVolume: Failed to GetClusterDetail: %v", err)
-		return nil, status.Errorf(codes.Internal, "CreateVolume failed with error %v", err)
-	}
-	volEnvironment := *clusterDetail.EnvironmentName
 	klog.Infof("CreateVolume: Creating volume %s with size %d GiB in Environment: %s", volName, volSizeGB, volEnvironment)
 	vol, err := cloud.CreateVolume(ctx, volName, volSizeGB, volType, volEnvironment, properties)
 	if err != nil {
